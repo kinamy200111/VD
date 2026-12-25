@@ -1,5 +1,5 @@
 --[[
-  AutoSkillCheck for Matcha (with WabiSabi UI)
+  AutoSkillCheck for Matcha (humanized, low-overhead, без UI)
 
   Автонажатие Space (действие skillcheck) на генераторах и при лечении.
 
@@ -11,21 +11,27 @@
   Rotation читается из памяти инстанса: Address + 0xD0 (float32, градусы).
 
   Хуманизация:
-    - по умолчанию 80% чеков целятся в success-зону (звук Great, +1);
+    - 80% чеков целятся в success-зону (звук Great, +1);
     - 20% чеков целятся в neutral-зону (звук Confirm, 0 очков, без фейла);
-    - точка нажатия каждый раз случайная внутри безопасного интервала.
+    - точка нажатия каждый раз случайная внутри безопасного интервала;
+    - время удержания Space рандомизируется (±8 мс).
+
+  Почему без меню:
+    WabiSabi-меню рендерило сотни Drawing-элементов каждый кадр и в Matcha
+    сильно роняло FPS (фризы), из-за чего линия за кадр пролетала 20-25°
+    и нажатия улетали из perfect-зоны в neutral. UI полностью выпилен;
+    настройки меняются в таблице CFG ниже (плюс F2 для вкл/выкл на лету).
+
+  Клавиши:
+    F2      - включить/выключить авто-нажатие (лёгкий опрос iskeypressed)
+    Стоп:   _G.AutoSkillCheck.stop()
 
   Запуск:  loadstring(readfile("autoskillcheck.lua"))()   (файл в C:/matcha/workspace)
-  Стоп:    _G.AutoSkillCheck.stop()
-  Меню:    WabiSabi-окно, сворачивается клавишей End, тоггл вкл/выкл — F2.
 ]]
 
--- Остановить прошлый запуск (скрипт + старое окно), если перезапускаем
+-- Остановить прошлый запуск, если перезапускаем
 if _G.AutoSkillCheck and _G.AutoSkillCheck.stop then
   pcall(_G.AutoSkillCheck.stop)
-end
-if _G.WabiSabi and _G.WabiSabi.Stop then
-  pcall(function() _G.WabiSabi:Stop() end)
 end
 
 local Players = game:GetService("Players")
@@ -35,20 +41,21 @@ local lp = Players.LocalPlayer
 local CFG = {
   ROTATION_OFFSET = 0xD0, -- float32 Rotation у GuiObject (проверено)
   VK_SPACE = 0x20,        -- Windows VK_SPACE
+  VK_TOGGLE = 0x71,       -- Windows VK_F2
   RELEASE_AFTER = 0.04,   -- через сколько отпустить клавишу (сек)
   DEBUG = true,           -- логировать старт/нажатия в консоль Matcha
 
-  ENABLED = true,         -- авто-нажатие вкл/выкл (F2 в меню)
+  ENABLED = true,         -- авто-нажатие вкл/выкл (F2)
 
   -- Хуманизация
   NONPERFECT_CHANCE = 0.20, -- 20% — neutral (не перфект), 80% — success (perfect/white)
   -- Смещение от Goal.Rotation, при котором жмём.
   -- Overshoot кадра/ввода добавляет несколько градусов (а при лаге — больше),
   -- поэтому целимся БЛИЖЕ К НИЖНЕЙ границе зоны, с запасом сверху.
-  GOOD_MIN = 102.5,         -- успех:  [102 .. 116]  (102.5 + овершут ~3-12° -> 105.5..114.5)
-  GOOD_MAX = 104.0,
-  NEUTRAL_MIN = 118.0,      -- нейтр:  (116 .. 159]  (118..132 + овершут даже 25° -> <=157)
-  NEUTRAL_MAX = 132.0,
+  GOOD_MIN = 102.2,         -- успех:  [102 .. 116]  — жмём сразу у входа, весь запас (≈13.8°) на овершут
+  GOOD_MAX = 103.2,
+  NEUTRAL_MIN = 118.0,      -- нейтр:  (116 .. 159]  (118..130 + овершут даже 25° -> <=155)
+  NEUTRAL_MAX = 130.0,
 }
 
 local S = {
@@ -66,171 +73,16 @@ local S = {
   nonperfect = 0,
   other = 0,
   lastText = "-",
+  lastFrameAt = 0,
+  lastDt = 0,
+  maxDt = 0,
+  lastLine = 0,
+  lastLineValid = false,
+  f2Down = false,
 }
-
-local statusPara, statsPara
-
-local function refreshUI()
-  if statusPara then
-    pcall(function()
-      statusPara:SetContent(string.format(
-        "Engine: %s | Auto: %s\nChecks: %d | Presses: %d\nPerfect: %d | Non-perfect: %d | Other/Fail: %d\nLast: %s",
-        S.running and "RUNNING" or "STOPPED",
-        CFG.ENABLED and "ON" or "OFF (F2)",
-        S.checks, S.presses,
-        S.perfect, S.nonperfect, S.other,
-        S.lastText
-      ))
-    end)
-  end
-  if statsPara then
-    pcall(function()
-      statsPara:SetContent(string.format(
-        "Chance: %d%% non-perfect / %d%% perfect\nPerfect target: +%.1f..%.1f deg\nNon-perfect target: +%.1f..%.1f deg\nRelease delay: %d ms\nDebug: %s",
-        math.floor(CFG.NONPERFECT_CHANCE * 100 + 0.5),
-        math.floor((1 - CFG.NONPERFECT_CHANCE) * 100 + 0.5),
-        CFG.GOOD_MIN, CFG.GOOD_MAX,
-        CFG.NEUTRAL_MIN, CFG.NEUTRAL_MAX,
-        math.floor(CFG.RELEASE_AFTER * 1000 + 0.5),
-        CFG.DEBUG and "on" or "off"
-      ))
-    end)
-  end
-end
-
--- ===== WabiSabi UI =====
-local Library
-local function fetchURL(url)
-  local ok, res = pcall(function() return game:HttpGet(url) end)
-  if ok and type(res) == "string" and #res > 0 then return res end
-  return httpget(url)
-end
-
-local okUI, errUI = pcall(function()
-  local src = fetchURL("https://scripts.wabisabi.mom/wabi-sabi-ui-lib.lua")
-  local fn = loadstring(src, "wabi-sabi-ui-lib")
-  assert(type(fn) == "function", "loadstring failed")
-  fn()
-  Library = WabiSabi
-  assert(type(Library) == "table", "WabiSabi global missing")
-
-  local Window = Library:CreateWindow({
-    Title = "Auto Skillcheck",
-    SubTitle = "humanized",
-    Size = Vector2.new(580, 480),
-    Resize = true,
-    ConfigName = "autoskillcheck",
-  })
-
-  local Main = Window:AddTab({ Title = "Main", Icon = "crosshair" })
-
-  local ctrl = Main:AddSection("Auto Skillcheck")
-  ctrl:AddToggle({
-    Id = "asc_enabled", Title = "Enabled", Description = "Toggle with F2",
-    Default = true, Keybind = "F2",
-    Callback = function(v)
-      CFG.ENABLED = v
-      refreshUI()
-    end,
-  })
-  ctrl:AddSlider({
-    Id = "asc_nonperfect", Title = "Non-perfect chance",
-    Description = "Percent of checks aimed at neutral zone instead of perfect",
-    Min = 0, Max = 100, Default = 20, Rounding = 0,
-    Callback = function(v)
-      CFG.NONPERFECT_CHANCE = v / 100
-      refreshUI()
-    end,
-  })
-  ctrl:AddSlider({
-    Id = "asc_release", Title = "Release delay",
-    Description = "How long to hold Space (ms)",
-    Min = 10, Max = 150, Default = 40, Rounding = 0,
-    Callback = function(v)
-      CFG.RELEASE_AFTER = v / 1000
-      refreshUI()
-    end,
-  })
-  ctrl:AddToggle({
-    Id = "asc_debug", Title = "Debug logs",
-    Description = "Print CHECK / PRESS lines to Matcha console",
-    Default = true,
-    Callback = function(v) CFG.DEBUG = v; refreshUI() end,
-  })
-
-  local zones = Main:AddSection("Zone targets (degrees from Goal.Rotation)")
-  zones:AddSlider({
-    Id = "asc_good_min", Title = "Perfect min",
-    Description = "Success window is 102..116",
-    Min = 102, Max = 116, Default = 102.5, Rounding = 1,
-    Callback = function(v) CFG.GOOD_MIN = v; refreshUI() end,
-  })
-  zones:AddSlider({
-    Id = "asc_good_max", Title = "Perfect max",
-    Description = "Success window is 102..116",
-    Min = 102, Max = 116, Default = 104.0, Rounding = 1,
-    Callback = function(v) CFG.GOOD_MAX = v; refreshUI() end,
-  })
-  zones:AddSlider({
-    Id = "asc_neutral_min", Title = "Non-perfect min",
-    Description = "Neutral window is 116..159",
-    Min = 117, Max = 150, Default = 118.0, Rounding = 1,
-    Callback = function(v) CFG.NEUTRAL_MIN = v; refreshUI() end,
-  })
-  zones:AddSlider({
-    Id = "asc_neutral_max", Title = "Non-perfect max",
-    Description = "Neutral window is 116..159",
-    Min = 117, Max = 150, Default = 132.0, Rounding = 1,
-    Callback = function(v) CFG.NEUTRAL_MAX = v; refreshUI() end,
-  })
-
-  local actions = Main:AddSection("Actions")
-  actions:AddButton({ Title = "Reset stats", Callback = function()
-    S.checks, S.presses = 0, 0
-    S.perfect, S.nonperfect, S.other = 0, 0, 0
-    S.lastText = "-"
-    refreshUI()
-  end })
-  actions:AddButton({ Title = "Unload UI & stop", Callback = function()
-    pcall(function() Library:Destroy() end)
-  end })
-
-  local StatsTab = Window:AddTab({ Title = "Stats", Icon = "activity" })
-  local statsSection = StatsTab:AddSection("Session")
-  statusPara = statsSection:AddParagraph({
-    Title = "Live stats", Content = "-", TitleAlignment = "Left", ContentAlignment = "Left",
-  })
-  statsPara = statsSection:AddParagraph({
-    Title = "Settings snapshot", Content = "-", TitleAlignment = "Left", ContentAlignment = "Left",
-  })
-  statsSection:AddButton({ Title = "Reset stats", Callback = function()
-    S.checks, S.presses = 0, 0
-    S.perfect, S.nonperfect, S.other = 0, 0, 0
-    S.lastText = "-"
-    refreshUI()
-  end })
-
-  local SettingsTab = Window:AddTab({ Title = "Settings", Icon = "settings" })
-  Window:BuildInterfaceSection(SettingsTab)
-  Window:BuildConfigSection(SettingsTab)
-  pcall(function() Library:LoadAutoloadConfig() end)
-
-  Library:OnUnload(function()
-    S.running = false
-    if S.conn then
-      pcall(function() S.conn:Disconnect() end)
-      S.conn = nil
-    end
-    pcall(keyrelease, CFG.VK_SPACE)
-  end)
-end)
-if not okUI then
-  print("[AutoSkillCheck] UI failed: " .. tostring(errUI))
-end
 
 -- ===== Engine =====
 
--- Выбрать исход и точку нажатия для нового чека
 local function pickRandom(lo, hi)
   if hi < lo then lo, hi = hi, lo end
   if hi == lo then return lo end
@@ -287,14 +139,16 @@ local function press()
   end
 
   S.presses += 1
-  S.lastText = string.format("#%d %s (aim=%s, off=+%.1f)", S.presses, actual, S.mode, off)
-  log(string.format("PRESS #%d [%s -> %s] line=%.2f goal=%.2f (offset=+%.1f)",
-    S.presses, S.mode, actual, l, g, off))
-  refreshUI()
+  S.lastText = string.format("#%d %s (aim=%s, off=+%.1f, dt=%.0fms)", S.presses, actual, S.mode, off, S.lastDt * 1000)
+  log(string.format("PRESS #%d [%s -> %s] line=%.2f goal=%.2f (offset=+%.1f, frame=%.0fms, maxFrame=%.0fms)",
+    S.presses, S.mode, actual, l, g, off, S.lastDt * 1000, S.maxDt * 1000))
 
   keypress(CFG.VK_SPACE)
+  -- лёгкий рандом времени удержания (±8 мс), чтобы не было идеально одинаковых нажатий
+  local hold = CFG.RELEASE_AFTER + (math.random() - 0.5) * 0.016
+  if hold < 0.01 then hold = 0.01 end
   task.spawn(function()
-    task.wait(CFG.RELEASE_AFTER)
+    task.wait(hold)
     keyrelease(CFG.VK_SPACE)
   end)
 end
@@ -304,54 +158,77 @@ local function resetState(reason)
   S.active = false
   S.pressed = false
   S.goal = 0
-  refreshUI()
 end
 
 local function onFrame()
   if not S.running then return end
   S.frames += 1
 
+  -- диагностика лагов: длительность кадра
+  local now = tick()
+  local dt = S.lastFrameAt > 0 and (now - S.lastFrameAt) or 0
+  S.lastFrameAt = now
+  if dt > 0 and dt < 1 then
+    S.lastDt = dt
+    if dt > S.maxDt then S.maxDt = dt end
+  end
+
+  -- F2: вкл/выкл авто-нажатие (edge-detect, без InputBegan/меню)
+  local f2 = iskeypressed(CFG.VK_TOGGLE)
+  if f2 and not S.f2Down then
+    CFG.ENABLED = not CFG.ENABLED
+    print("[AutoSkillCheck] F2 -> " .. (CFG.ENABLED and "ON" or "OFF"))
+  end
+  S.f2Down = f2
+
   if not CFG.ENABLED then
     if S.active then resetState("disabled") end
     return
   end
 
-  -- если ссылки умерли/не созданы — обновить
-  if not line or not goal or not line.Address or not goal.Address then
-    local l, g = getRefs()
-    if l then line = l end
-    if g then goal = g end
+  -- ссылки: обновляем, если пропали/сменились, и раз в ~2 сек (респавн/пересоздание GUI)
+  if not line or not goal or not line.Address or not goal.Address or (S.frames % 120 == 0) then
+    local l2, g2 = getRefs()
+    if l2 and (not line or l2.Address ~= line.Address) then line = l2 end
+    if g2 and (not goal or g2.Address ~= goal.Address) then goal = g2 end
     if not line or not goal then return end
   end
 
   local g = readRot(goal)
   local l = readRot(line)
-  local idle = math.abs(g) < 0.001 and math.abs(l) < 0.001
+  -- idle: скрытый GUI (0,0) или артефактные отрицательные значения (goal=-1.83, line=-1)
+  local idle = (math.abs(g) < 0.001 and math.abs(l) < 0.001)
+    or g < -0.001
+    or (g <= 0.001 and l < -0.001)
 
   if idle then
+    S.lastLineValid = false
     if S.active then resetState("idle") else S.pressed = false end
     return
   end
+
+  -- страховка: линия резко ушла назад (новый твин/новый чек) — тоже считаем новым чеком
+  local lineDrop = S.lastLineValid and (l < S.lastLine - 15)
+  S.lastLine = l
+  S.lastLineValid = true
 
   if not S.active then
     -- новый чек с нуля
     S.active = true
     S.pressed = false
     S.goal = g
-    rollTarget()
     S.checks += 1
+    rollTarget()
     log(string.format("CHECK #%d start  goal=%.2f line=%.2f -> aim=%s +%.1f",
       S.checks, g, l, S.mode, S.targetOffset))
-    refreshUI()
-  elseif math.abs(g - S.goal) > 0.25 then
+  elseif math.abs(g - S.goal) > 0.25 or lineDrop then
     -- следующий чек после успеха/нейтрали (без сброса в 0)
     S.goal = g
     S.pressed = false
-    rollTarget()
     S.checks += 1
-    log(string.format("CHECK #%d next   goal=%.2f line=%.2f -> aim=%s +%.1f",
-      S.checks, g, l, S.mode, S.targetOffset))
-    refreshUI()
+    rollTarget()
+    log(string.format("CHECK #%d next   goal=%.2f line=%.2f -> aim=%s +%.1f%s",
+      S.checks, g, l, S.mode, S.targetOffset, lineDrop and " (line drop)" or ""))
   end
 
   if not S.pressed then
@@ -372,13 +249,9 @@ end
 pcall(setrobloxinput, true)
 S.conn = RunService.RenderStepped:Connect(onFrame)
 
-refreshUI()
-
 _G.AutoSkillCheck = {
   state = S,
   config = CFG,
-  library = Library,
-  refresh = refreshUI,
   stop = function()
     S.running = false
     if S.conn then
@@ -386,9 +259,10 @@ _G.AutoSkillCheck = {
       S.conn = nil
     end
     pcall(keyrelease, CFG.VK_SPACE)
-    if Library and Library.Stop then pcall(function() Library:Stop() end) end
     print("[AutoSkillCheck] stopped")
   end,
 }
 
-print("[AutoSkillCheck] loaded; rotation offset 0xD0; humanized; UI=" .. (Library and "on" or "off"))
+print(string.format(
+  "[AutoSkillCheck] loaded (no UI); humanized (%d%% non-perfect); F2 toggle; stop: _G.AutoSkillCheck.stop()",
+  math.floor(CFG.NONPERFECT_CHANCE * 100 + 0.5)))
